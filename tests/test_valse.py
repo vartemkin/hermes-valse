@@ -258,7 +258,7 @@ class TestValseInbound:
 
 
 class TestValseReactions:
-    """reaction.set/remove outbound (lifecycle 👀→✅/❌) and the inbound
+    """No automatic reactions, and the inbound
     message.reactions summary -> per-user added/removed fan-out (§13)."""
 
     @staticmethod
@@ -266,28 +266,14 @@ class TestValseReactions:
         return SimpleNamespace(source=SimpleNamespace(chat_id=chat_id), message_id=message_id)
 
     @pytest.mark.asyncio
-    async def test_lifecycle_swaps_ack_for_outcome_reaction(self, monkeypatch):
+    async def test_processing_a_message_adds_no_reaction(self, monkeypatch):
         from gateway.platforms.event import ProcessingOutcome
         adapter = _make_adapter(monkeypatch)
         adapter._ws = _FakeWS()
         event = self._event()
         await adapter.on_processing_start(event)
-        assert adapter._ws.frames == [
-            {"type": "reaction.set", "chatId": "c1", "messageId": "m1", "reaction": "👀"}]
-        adapter._ws.frames.clear()
-        await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)  # base hook
-        assert [(f["type"], f.get("reaction")) for f in adapter._ws.frames] == \
-            [("reaction.remove", None), ("reaction.set", "✅")]
-
-    @pytest.mark.asyncio
-    async def test_reactions_can_be_switched_off_by_env(self, monkeypatch):
-        from gateway.platforms.event import ProcessingOutcome
-        monkeypatch.setenv("VALSE_REACTIONS", "false")
-        adapter = _make_adapter(monkeypatch)
-        adapter._ws = _FakeWS()
-        event = self._event()
-        await adapter.on_processing_start(event)
-        await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
+        for outcome in ProcessingOutcome:
+            await adapter.on_processing_complete(event, outcome)
         assert adapter._ws.frames == []
 
     @pytest.mark.asyncio
@@ -445,7 +431,7 @@ class TestValseAgentTools:
 
     @pytest.mark.asyncio
     async def test_a_different_reaction_on_the_message_does_not_fake_the_receipt(self, monkeypatch):
-        adapter = _make_adapter(monkeypatch)  # the lifecycle ✅ broadcast lands on the same message
+        adapter = _make_adapter(monkeypatch)  # another reaction lands on the same message
         adapter._my_user_id = "bot1"
         adapter._ws = _FakeWS()
         adapter._chats.cache["c1"] = {"name": "c1", "type": "direct"}

@@ -22,7 +22,7 @@ history.py        message -> chat tracking, 'last' / 'last_out' aliases
 reactions.py      reaction snapshot diffing
 chats.py          chat name/type cache
 media.py          inbound attachment caching
-settings.py       credentials, switches, requirement checks
+settings.py       credentials, requirement checks
 setup_wizard.py   interactive setup
 gateway_env.py    env -> gateway config bridge (EnvCred rows, AUTHZ env names)
 adapter_hint.py   platform hint strings for the agent prompt
@@ -61,7 +61,6 @@ Environment (secrets belong in `$HERMES_HOME/.env`; compose passes them from `/w
 | `VALSE_HOME_CHANNEL` / `_NAME` | proactive-message chat |
 | `VALSE_ALLOWED_USERS` | comma-separated allowed sender ids/emails |
 | `VALSE_ALLOW_ALL_USERS` | `true` to skip the allowlist |
-| `VALSE_REACTIONS` | 👀 while a turn runs, ✅/❌ when it lands (default `true`) |
 
 All three credentials must be present for the platform to connect; partial
 credentials leave it disabled. The same values can live in
@@ -69,6 +68,9 @@ credentials leave it disabled. The same values can live in
 `client_id`).
 
 ## Agent tools
+
+The plugin never reacts on its own: a reaction appears only when the agent calls
+`valse_react`.
 
 While connected, the plugin exposes the `valse` toolset (scoped to this
 platform): `valse_react`, `valse_edit_message`, `valse_delete_message`. The

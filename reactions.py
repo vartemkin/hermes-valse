@@ -19,7 +19,7 @@ class ReactionChange(NamedTuple):
 
 class ReactionUpdate(NamedTuple):
     confirmation: Optional[str]  # BroadcastWaiters kind proven by the bot's own reaction
-    changes: list[ReactionChange]  # other users only; the bot's would echo its lifecycle emoji
+    changes: list[ReactionChange]  # other users only; the bot's own are skipped
 
 
 class ReactionTracker:

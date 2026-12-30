@@ -1,17 +1,14 @@
-"""Credentials, feature switches and requirement checks."""
+"""Credentials and requirement checks."""
 
 from __future__ import annotations
 
 import logging
-import os
 from typing import NamedTuple
 
 from gateway.config import PlatformConfig
 from gateway.platforms._shared import env_is_connected, extra_or_secret
 
 logger = logging.getLogger(__name__)
-
-_FALSY = ("0", "false", "no", "off")
 
 
 class Credentials(NamedTuple):
@@ -42,10 +39,6 @@ def load_credentials(config: PlatformConfig) -> Credentials:
         client_id=(read("client_id", "VALSE_CLIENT_ID").strip()
                    or email.split("@", 1)[0] or "hermes-valse"),
     )
-
-
-def reactions_enabled() -> bool:
-    return os.environ.get("VALSE_REACTIONS", "true").strip().lower() not in _FALSY
 
 
 def check_requirements() -> bool:

@@ -12,7 +12,6 @@ Environment variables:
     VALSE_CLIENT_ID         WS clientId label (default: the email's local part)
     VALSE_ALLOWED_USERS     Comma-separated VALSE user IDs
     VALSE_HOME_CHANNEL      Chat ID for cron/notification delivery
-    VALSE_REACTIONS         👀/✅/❌ reactions on processed messages (default true)
 """
 
 from __future__ import annotations
@@ -59,10 +58,6 @@ class ValseAdapter(BasePlatformAdapter):
 
     splits_long_messages = True  # send() chunks at the server's text ceiling (§7)
     serial_receive_loop = True   # each event is awaited before the next frame is read
-
-    # Used by the processing-lifecycle hooks. VALSE stores one reaction per user per
-    # message, so the base complete-hook's remove-then-add swap is exact.
-    _ACK_EMOJI, _OK_EMOJI, _FAIL_EMOJI = "👀", "✅", "❌"
 
     def __init__(self, config: PlatformConfig):
         # Built per instance, not at import: the registry does not know "valse" until
@@ -443,7 +438,7 @@ class ValseAdapter(BasePlatformAdapter):
                          reply_to: Optional[str] = None, metadata: _Metadata = None) -> SendResult:
         return await self._send_local(chat_id, video_path, "video", caption, reply_to, metadata)
 
-    # --- Fire-and-forget operations (core streaming and lifecycle paths) ---
+    # --- Fire-and-forget operations (core streaming paths) ---
 
     async def _fire(self, frame: dict[str, Any]) -> bool:
         """Best-effort send; True if the frame was written (not that the server applied it)."""
@@ -473,24 +468,6 @@ class ValseAdapter(BasePlatformAdapter):
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         return await self._fire(wire.message_delete(chat_id, message_id))
-
-    async def _add_reaction(self, chat_id: str, message_id: str, emoji: str) -> None:
-        await self._fire(wire.reaction_set(chat_id, message_id, emoji))
-
-    async def _remove_reaction(self, chat_id: str, message_id: str) -> None:
-        await self._fire(wire.reaction_remove(chat_id, message_id))
-
-    async def on_processing_start(self, event: MessageEvent) -> None:
-        """👀 while the turn runs; the base completion hook swaps it for ✅/❌."""
-        if not self._reactions_enabled():
-            return
-        chat_id = getattr(event.source, "chat_id", None)
-        message_id = getattr(event, "message_id", None)
-        if chat_id and message_id:
-            await self._add_reaction(str(chat_id), str(message_id), self._ACK_EMOJI)
-
-    def _reactions_enabled(self) -> bool:  # also consulted by the base completion hook
-        return settings.reactions_enabled()
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         if chat_id not in self._chats.cache:
