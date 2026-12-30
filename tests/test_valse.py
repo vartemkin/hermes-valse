@@ -185,6 +185,15 @@ class TestValseSend:
         assert "not_found" in result.error
 
 
+    @pytest.mark.asyncio
+    async def test_delete_sends_the_protocol_message_ids_array(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter._ws = _FakeWS()
+        assert await adapter.delete_message("c1", "m1") is True
+        assert adapter._ws.frames == [
+            {"type": "message.delete", "chatId": "c1", "messageIds": ["m1"]}]  # protocol.ts:208
+
+
 class TestValseInbound:
     @pytest.mark.asyncio
     async def test_self_duplicate_and_system_frames_are_dropped(self, monkeypatch):

@@ -523,7 +523,10 @@ class ValseAdapter(BasePlatformAdapter):
         if self._ws is None:
             return False
         with contextlib.suppress(Exception):
-            await self._ws.send_json({"type": "message.delete", "chatId": chat_id, "messageId": message_id})
+            # protocol.ts:208 — delete takes a messageIds ARRAY; a singular "messageId" is
+            # silently invalid_payload server-side (the old adapter got this right).
+            await self._ws.send_json({"type": "message.delete", "chatId": chat_id,
+                                      "messageIds": [message_id]})
         return True
 
     # --- Reactions (§13: reaction.set/remove; one per user per message) ---
