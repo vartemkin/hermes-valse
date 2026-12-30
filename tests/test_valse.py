@@ -247,6 +247,76 @@ class TestValseInbound:
         assert seen == []
 
 
+class TestValseReactions:
+    """reaction.set/remove outbound (lifecycle 👀→✅/❌) and the inbound
+    message.reactions summary -> per-user added/removed fan-out (§13)."""
+
+    @staticmethod
+    def _event(chat_id="c1", message_id="m1"):
+        return SimpleNamespace(source=SimpleNamespace(chat_id=chat_id), message_id=message_id)
+
+    @pytest.mark.asyncio
+    async def test_lifecycle_swaps_ack_for_outcome_reaction(self, monkeypatch):
+        from gateway.platforms.event import ProcessingOutcome
+        adapter = _make_adapter(monkeypatch)
+        adapter._ws = _FakeWS()
+        event = self._event()
+        await adapter.on_processing_start(event)
+        assert adapter._ws.frames == [
+            {"type": "reaction.set", "chatId": "c1", "messageId": "m1", "reaction": "👀"}]
+        adapter._ws.frames.clear()
+        await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)  # base hook
+        assert [(f["type"], f.get("reaction")) for f in adapter._ws.frames] == \
+            [("reaction.remove", None), ("reaction.set", "✅")]
+
+    @pytest.mark.asyncio
+    async def test_reactions_can_be_switched_off_by_env(self, monkeypatch):
+        from gateway.platforms.event import ProcessingOutcome
+        monkeypatch.setenv("VALSE_REACTIONS", "false")
+        adapter = _make_adapter(monkeypatch)
+        adapter._ws = _FakeWS()
+        event = self._event()
+        await adapter.on_processing_start(event)
+        await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
+        assert adapter._ws.frames == []
+
+    @pytest.mark.asyncio
+    async def test_inbound_summaries_diff_into_hook_events(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter._my_user_id = "bot1"
+        seen = []
+
+        async def hook(payload):
+            seen.append((payload["event_name"], payload["user_id"], payload["reaction"]))
+
+        adapter.set_reaction_handler(hook)
+
+        def frame(user_ids_by_emoji):
+            return {"type": "message.reactions", "chatId": "c1", "messageId": "m1",
+                    "reactions": [{"reaction": r, "kind": "emoji", "userIds": uids}
+                                  for r, uids in user_ids_by_emoji.items()]}
+
+        await adapter._dispatch_frame(frame({"👍": ["u9"]}))          # first sight: added
+        await adapter._dispatch_frame(frame({"👍": ["u9", "bot1"]}))  # own reaction: silent
+        await adapter._dispatch_frame(frame({"❤️": ["u9"]}))           # replace: removed+added
+        assert seen == [("reaction:added", "u9", "👍"),
+                        ("reaction:removed", "u9", "👍"), ("reaction:added", "u9", "❤️")]
+
+    @pytest.mark.asyncio
+    async def test_broken_hook_does_not_kill_the_receive_loop(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter._my_user_id = "bot1"
+
+        async def boom(payload):
+            raise RuntimeError("hook exploded")
+
+        adapter.set_reaction_handler(boom)
+        await adapter._dispatch_frame({"type": "message.reactions", "chatId": "c1",
+                                       "messageId": "m1", "reactions":
+                                       [{"reaction": "👍", "kind": "emoji", "userIds": ["u9"]}]})
+        assert adapter._reaction_state["m1"] == {"u9": ("👍", "emoji")}  # state kept despite the hook
+
+
 class TestValseStandalone:
     @pytest.mark.asyncio
     async def test_missing_credentials_report_nothing_sent(self, monkeypatch):

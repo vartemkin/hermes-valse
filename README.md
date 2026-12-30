@@ -50,6 +50,7 @@ Environment (secrets belong in `$HERMES_HOME/.env`; compose passes them from `/w
 | `VALSE_HOME_CHANNEL` / `_NAME` | proactive-message chat |
 | `VALSE_ALLOWED_USERS` | comma-separated allowed sender ids/emails |
 | `VALSE_ALLOW_ALL_USERS` | `true` to skip the allowlist |
+| `VALSE_REACTIONS` | 👀 while a turn runs, ✅/❌ when it lands (default `true`) |
 
 All three credentials must be present for the platform to connect; partial
 credentials leave it disabled. The same values can live in

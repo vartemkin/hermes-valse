@@ -13,6 +13,8 @@ Environment variables:
     VALSE_CLIENT_ID         WS clientId label (default: the email's local part)
     VALSE_ALLOWED_USERS     Comma-separated VALSE user IDs
     VALSE_HOME_CHANNEL      Chat ID for cron/notification delivery
+    VALSE_REACTIONS         👀/✅/❌ reactions on processed messages (default true;
+                            false/0/no/off opts out)
 """
 
 from __future__ import annotations
@@ -62,7 +64,11 @@ _CHAT_TYPE = {"direct": "dm", "group": "group", "channel": "channel"}
 _FRAME_HANDLERS = {  # frame type -> adapter method (dispatch by table, not if-ladders)
     "message.new": "_on_message_new", "message.ack": "_on_message_ack",
     "session.error": "_on_session_error", "chats.list": "_on_chats_list",
+    "message.reactions": "_on_message_reactions",
 }
+
+# Bounded per-message reaction snapshots (the server sends summaries, not deltas).
+_REACTION_STATE_MAX = 512
 
 
 def _creds(config: PlatformConfig) -> tuple[str, str, str, str]:
@@ -102,6 +108,11 @@ class ValseAdapter(BasePlatformAdapter):
     splits_long_messages = True  # send() chunks at the server's 10k text ceiling (§7)
     serial_receive_loop = True   # the receive loop awaits each event before reading the next
 
+    # 👀 while a turn runs, ✅/❌ when it lands (core's processing-lifecycle hooks,
+    # base.py:3259). VALSE stores one reaction per user per message, so the
+    # complete-hook's remove-then-add swap is exact — no stacking cleanup needed.
+    _ACK_EMOJI, _OK_EMOJI, _FAIL_EMOJI = "👀", "✅", "❌"
+
     def __init__(self, config: PlatformConfig):
         # Built here, not at import: as a user-installed plugin this module executes
         # before the registry knows "valse", so Platform() only resolves per instance.
@@ -118,6 +129,8 @@ class ValseAdapter(BasePlatformAdapter):
         self._pending_chats: Optional[asyncio.Future] = None
         self._chat_cache: dict[str, dict[str, str]] = {}
         self._dedup = MessageDeduplicator()
+        # message_id -> {user_id: (emoji, kind)}: last message.reactions snapshot per message.
+        self._reaction_state: dict[str, dict[str, tuple[str, str]]] = {}
 
     def _fail(self, code: str, message: str, *, retryable: bool) -> bool:
         self._set_fatal_error(code, message, retryable=retryable)
@@ -315,6 +328,39 @@ class ValseAdapter(BasePlatformAdapter):
             source=source, raw_message=frame.get("message") or frame, message_id=msg.id,
             media_urls=media_urls, media_types=media_types, reply_to_message_id=msg.reply_to_message_id))
 
+    async def _on_message_reactions(self, frame: dict[str, Any]) -> None:
+        """The server broadcasts full per-message summaries, not deltas — diff them against
+        the previous snapshot so HookRegistry sees per-user reaction:added/removed (§13).
+        The bot's own reactions are skipped: they would only echo its lifecycle emoji."""
+        message_id = str(frame.get("messageId") or "")
+        if not message_id:
+            return
+        current: dict[str, tuple[str, str]] = {}
+        for summary in frame.get("reactions") or []:
+            if not isinstance(summary, dict):
+                continue
+            emoji = str(summary.get("reaction") or "")
+            for uid in summary.get("userIds") or []:
+                current[str(uid)] = (emoji, str(summary.get("kind") or "emoji"))
+        if len(self._reaction_state) >= _REACTION_STATE_MAX and message_id not in self._reaction_state:
+            self._reaction_state.pop(next(iter(self._reaction_state)), None)  # drop the oldest entry
+        previous, self._reaction_state[message_id] = self._reaction_state.get(message_id, {}), current
+        handler = self._reaction_handler
+        if handler is None:
+            return
+        for event_name, before, after in (("reaction:removed", previous, current),
+                                          ("reaction:added", current, previous)):
+            for uid, reaction in before.items():
+                if uid == self._my_user_id or after.get(uid) == reaction:
+                    continue
+                try:
+                    await handler({"platform": "valse", "event_name": event_name,
+                                   "reaction": reaction[0], "user_id": uid, "item_user_id": None,
+                                   "channel_id": str(frame.get("chatId") or ""),
+                                   "message_ts": message_id, "event_ts": None, "raw_event": frame})
+                except Exception as exc:  # a broken hook must never kill the receive loop
+                    logger.debug("VALSE: reaction hook failed (%s)", type(exc).__name__)
+
     async def _fetch_attachment(self, msg: wire.WireMessage) -> tuple[list[str], list[str]]:
         client = self._client
         if client is None:
@@ -479,6 +525,34 @@ class ValseAdapter(BasePlatformAdapter):
         with contextlib.suppress(Exception):
             await self._ws.send_json({"type": "message.delete", "chatId": chat_id, "messageId": message_id})
         return True
+
+    # --- Reactions (§13: reaction.set/remove; one per user per message) ---
+
+    def _reactions_enabled(self) -> bool:
+        return os.environ.get("VALSE_REACTIONS", "true").strip().lower() not in ("0", "false", "no", "off")
+
+    async def _add_reaction(self, chat_id: str, message_id: str, emoji: str) -> None:
+        if self._ws is None:
+            return
+        with contextlib.suppress(Exception):  # fire-and-forget: message.reactions is the confirmation
+            await self._ws.send_json({"type": "reaction.set", "chatId": chat_id,
+                                      "messageId": message_id, "reaction": emoji})
+
+    async def _remove_reaction(self, chat_id: str, message_id: str) -> None:
+        if self._ws is None:
+            return
+        with contextlib.suppress(Exception):
+            await self._ws.send_json({"type": "reaction.remove", "chatId": chat_id,
+                                      "messageId": message_id})
+
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        """👀 on the triggering message while the turn runs; base's on_processing_complete
+        hook swaps it for _OK_EMOJI/_FAIL_EMOJI (valuable on the slow turns, §10)."""
+        if not self._reactions_enabled():
+            return
+        chat_id, message_id = getattr(event.source, "chat_id", None), getattr(event, "message_id", None)
+        if chat_id and message_id:
+            await self._add_reaction(str(chat_id), str(message_id), self._ACK_EMOJI)
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         if chat_id not in self._chat_cache:
