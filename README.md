@@ -1,4 +1,4 @@
-# valse_platform — VALSE Messenger gateway plugin for Hermes Agent
+# hermes-valse — VALSE Messenger gateway plugin for Hermes Agent
 
 A standalone (out-of-tree) **platform plugin**: it teaches the Hermes gateway the
 `valse` platform (VALSE Messenger, WebSocket bot protocol — see `BOT_GUIDE.md`
@@ -34,7 +34,7 @@ hermes plugins enable platforms/valse
 ```
 
 With Docker, `/work/docker-compose.yml` bind-mounts this repo to exactly that
-path (`./valse_platform:/opt/data/plugins/platforms/valse:ro`); run the enable
+path (`./hermes-valse:/opt/data/plugins/platforms/valse:ro`); run the enable
 once via `docker compose run --rm gateway hermes plugins enable platforms/valse`.
 
 ## Configuration
@@ -61,7 +61,7 @@ credentials leave it disabled. The same values can live in
 Need a Hermes checkout (for `gateway.*` imports) and its PM test environment:
 
 ```
-cd valse_platform
+cd hermes-valse
 <hermes-test-env-python> -m pytest tests -q
 # hermes checkout location: sibling ./hermes-agent by default, or HERMES_REPO=/path
 ```
