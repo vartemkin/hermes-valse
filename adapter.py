@@ -65,10 +65,16 @@ _FRAME_HANDLERS = {  # frame type -> adapter method (dispatch by table, not if-l
     "message.new": "_on_message_new", "message.ack": "_on_message_ack",
     "session.error": "_on_session_error", "chats.list": "_on_chats_list",
     "message.reactions": "_on_message_reactions",
+    "message.updated": "_on_message_updated", "message.deleted": "_on_message_deleted",
 }
 
 # Bounded per-message reaction snapshots (the server sends summaries, not deltas).
 _REACTION_STATE_MAX = 512
+# Agent-tool settle confirmation: edit/delete/reaction have no ack — the only receipt is
+# the broadcast (protocol.ts:272-273), and it normally arrives well under a second.
+_SETTLE_TIMEOUT_S = 10.0
+# Cap for the message_id -> chat alias map (last_in/last_out are per-chat, naturally bounded).
+_TRACK_MAX = 1024
 
 
 def _creds(config: PlatformConfig) -> tuple[str, str, str, str]:
@@ -101,6 +107,10 @@ def validate_config(config: PlatformConfig) -> bool:
 
 _is_connected = _env_is_connected("VALSE_API_URL", "VALSE_BOT_EMAIL", "VALSE_BOT_PASSWORD")
 
+# The live adapter the agent tools (valse_react / valse_edit_message / valse_delete_message)
+# drive: set on connect, cleared on disconnect — the tools are registered once per process.
+_ACTIVE: Optional["ValseAdapter"] = None
+
 
 class ValseAdapter(BasePlatformAdapter):
     """Gateway adapter for VALSE Messenger (bot = a regular user account)."""
@@ -131,6 +141,13 @@ class ValseAdapter(BasePlatformAdapter):
         self._dedup = MessageDeduplicator()
         # message_id -> {user_id: (emoji, kind)}: last message.reactions snapshot per message.
         self._reaction_state: dict[str, dict[str, tuple[str, str]]] = {}
+        # Agent-tool support: message_id -> [(kind, future)] waiters for the broadcast that
+        # confirms an edit/delete/reaction; plus alias bookkeeping for '' / last / last_out.
+        self._settlers: dict[str, list[tuple[str, asyncio.Future]]] = {}
+        self._last_in: dict[str, str] = {}
+        self._last_out: dict[str, str] = {}
+        self._msg_chat: dict[str, str] = {}
+        self._active_chat = ""
 
     def _fail(self, code: str, message: str, *, retryable: bool) -> bool:
         self._set_fatal_error(code, message, retryable=retryable)
@@ -139,6 +156,7 @@ class ValseAdapter(BasePlatformAdapter):
     # --- Lifecycle ---
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
+        global _ACTIVE
         if not (self._api_url and self._bot_email and self._bot_password):
             return self._fail("config_missing", "VALSE_API_URL, VALSE_BOT_EMAIL and "
                                                 "VALSE_BOT_PASSWORD must all be set", retryable=False)
@@ -165,10 +183,14 @@ class ValseAdapter(BasePlatformAdapter):
             return self._fail("handshake_failed", f"VALSE handshake failed: {detail}", retryable=True)
         self._mark_connected()
         self._wire_plugin_handlers(None)
+        _ACTIVE = self  # from here the agent tools may drive this adapter
         logger.info("VALSE: connected as %s to %s", self._bot_email, self._api_url)
         return True
 
     async def disconnect(self) -> None:
+        global _ACTIVE
+        if _ACTIVE is self:
+            _ACTIVE = None
         self._closing = True
         await cancel_task(self._ws_task)
         self._ws_task = None
@@ -190,6 +212,11 @@ class ValseAdapter(BasePlatformAdapter):
             if not fut.done():
                 fut.cancel()
         self._pending_acks.clear()
+        for waiters in self._settlers.values():  # tool calls waiting on a broadcast that
+            for _, fut in waiters:               # can never arrive on a dead WS fail fast
+                if not fut.done():
+                    fut.cancel()
+        self._settlers.clear()
 
     # --- WebSocket session (single receiver for ALL inbound frames) ---
 
@@ -310,6 +337,7 @@ class ValseAdapter(BasePlatformAdapter):
             return
         if msg.sender_id == self._my_user_id or self._dedup.is_duplicate(msg.id):
             return  # self-filter (§6) + redelivery dedup
+        self._remember_in(msg.chat_id, msg.id)
         cached = self._chat_cache.get(msg.chat_id)
         if cached is None:
             asyncio.create_task(self._refresh_chats())  # next message gets the real type
@@ -345,6 +373,7 @@ class ValseAdapter(BasePlatformAdapter):
         if len(self._reaction_state) >= _REACTION_STATE_MAX and message_id not in self._reaction_state:
             self._reaction_state.pop(next(iter(self._reaction_state)), None)  # drop the oldest entry
         previous, self._reaction_state[message_id] = self._reaction_state.get(message_id, {}), current
+        self._resolve_settlers("react" if self._my_user_id in current else "unreact", message_id)
         handler = self._reaction_handler
         if handler is None:
             return
@@ -360,6 +389,18 @@ class ValseAdapter(BasePlatformAdapter):
                                    "message_ts": message_id, "event_ts": None, "raw_event": frame})
                 except Exception as exc:  # a broken hook must never kill the receive loop
                     logger.debug("VALSE: reaction hook failed (%s)", type(exc).__name__)
+
+    async def _on_message_updated(self, frame: dict[str, Any]) -> None:
+        """Settle receipt for message.edit (protocol.ts:272) — no core event needed."""
+        message_id = str((frame.get("message") or {}).get("id") or "")
+        if message_id:
+            self._remember_msg(message_id, str(frame.get("chatId") or ""))
+            self._resolve_settlers("edit", message_id)
+
+    async def _on_message_deleted(self, frame: dict[str, Any]) -> None:
+        """Settle receipt for message.delete (protocol.ts:273)."""
+        for message_id in frame.get("messageIds") or []:
+            self._resolve_settlers("delete", str(message_id))
 
     async def _fetch_attachment(self, msg: wire.WireMessage) -> tuple[list[str], list[str]]:
         client = self._client
@@ -421,7 +462,9 @@ class ValseAdapter(BasePlatformAdapter):
             code = str(ack["ackError"])
             return SendResult(success=False, error=f"VALSE refused the message: {code}",
                               retryable=code == "rate_limited")
-        return SendResult(success=True, message_id=str(ack.get("messageId") or client_msg_id))
+        message_id = str(ack.get("messageId") or client_msg_id)
+        self._remember_out(str(payload.get("chatId") or ""), message_id)
+        return SendResult(success=True, message_id=message_id)
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: _Metadata = None) -> SendResult:
@@ -564,6 +607,95 @@ class ValseAdapter(BasePlatformAdapter):
         if info is None:
             return {"name": chat_id, "type": "dm"}
         return {"name": info["name"] or chat_id, "type": _CHAT_TYPE.get(info["type"], "dm")}
+
+    # --- Agent-tool support: alias bookkeeping + settled send (§7, §13) ---
+
+    def _remember_in(self, chat_id: str, message_id: str) -> None:
+        self._active_chat = chat_id
+        self._last_in[chat_id] = message_id
+        self._remember_msg(message_id, chat_id)
+
+    def _remember_out(self, chat_id: str, message_id: str) -> None:
+        if chat_id and message_id:
+            self._last_out[chat_id] = message_id
+            self._remember_msg(message_id, chat_id)
+
+    def _remember_msg(self, message_id: str, chat_id: str) -> None:
+        if len(self._msg_chat) >= _TRACK_MAX and message_id not in self._msg_chat:
+            self._msg_chat.pop(next(iter(self._msg_chat)), None)  # drop the oldest alias
+        self._msg_chat[message_id] = chat_id
+
+    def _resolve_msg(self, message_id: str, chat_id: str) -> tuple[Optional[str], Optional[str], str]:
+        """Tool-argument resolution: ''/'last' = last inbound in the chat, 'last_out' = the
+        bot's last acked send; empty chat_id falls back to the latest task's chat, and a
+        message id the adapter has seen resolves its own chat."""
+        message_id, chat_id = message_id.strip(), chat_id.strip()
+        # dict order = insertion order: the fallback chats are the most recently seen ones
+        # (cron-driven turns have no _active_chat but do have history to act on).
+        if message_id in ("", "last", "last_in"):
+            chat = chat_id or self._active_chat or next(reversed(self._last_in), "")
+            mid = self._last_in.get(chat, "")
+            if not mid:
+                return None, None, f"no inbound messages in chat {chat or '?'}"
+            return chat, mid, ""
+        if message_id == "last_out":
+            chat = chat_id or self._active_chat or next(reversed(self._last_out), "")
+            mid = self._last_out.get(chat, "")
+            if not mid:
+                return None, None, f"the bot has not sent anything in chat {chat or '?'} yet"
+            return chat, mid, ""
+        chat = chat_id or self._msg_chat.get(message_id) or self._active_chat
+        if not chat:
+            return None, None, (f"unknown chat for message {message_id} — pass chat_id "
+                                "(the bot's regular chat is filled in automatically)")
+        return chat, message_id, ""
+
+    def _resolve_settlers(self, kind: str, message_id: str) -> None:
+        for waiter_kind, fut in self._settlers.get(message_id, ()):
+            if waiter_kind == kind and not fut.done():
+                fut.set_result(True)
+
+    async def _settle_send(self, frame: dict[str, Any], kind: str, message_id: str) -> bool:
+        """Send a frame that has no ack and await the broadcast confirming it (protocol.ts:
+        272-275). Only agent tools pay this round-trip — an unconfirmed "success" they would
+        report to the user is a lie; core's streaming paths stay fire-and-forget."""
+        if self._ws is None:
+            return False
+        fut = asyncio.get_running_loop().create_future()
+        waiters = self._settlers.setdefault(message_id, [])
+        waiters.append((kind, fut))
+        try:
+            await self._ws.send_json(frame)
+            await asyncio.wait_for(fut, _SETTLE_TIMEOUT_S)
+            return True
+        except Exception as exc:  # timeout, dead WS, or teardown cancelling us
+            logger.debug("VALSE: %s of %s unconfirmed (%s)", kind, message_id, type(exc).__name__)
+            return False
+        finally:
+            with contextlib.suppress(ValueError):
+                waiters.remove((kind, fut))  # Future has no __eq__: this matches by identity
+            if not waiters:
+                self._settlers.pop(message_id, None)
+
+    async def _edit_settled(self, chat_id: str, message_id: str, content: str) -> bool:
+        frame = {"type": "message.edit", "chatId": chat_id, "messageId": message_id,
+                 "text": self.format_message(content)[:wire.MAX_TEXT_LEN]}
+        if not wire.fits_wire(frame):
+            return False
+        return await self._settle_send(frame, "edit", message_id)
+
+    async def _delete_settled(self, chat_id: str, message_id: str) -> bool:
+        return await self._settle_send({"type": "message.delete", "chatId": chat_id,
+                                        "messageIds": [message_id]}, "delete", message_id)
+
+    async def _react_settled(self, chat_id: str, message_id: str, emoji: str) -> bool:
+        return await self._settle_send({"type": "reaction.set", "chatId": chat_id,
+                                        "messageId": message_id, "reaction": emoji},
+                                       "react", message_id)
+
+    async def _unreact_settled(self, chat_id: str, message_id: str) -> bool:
+        return await self._settle_send({"type": "reaction.remove", "chatId": chat_id,
+                                        "messageId": message_id}, "unreact", message_id)
 
 
 async def _cache_inbound(kind: str, mime: str, name: str, data: bytes) -> str:
@@ -733,9 +865,123 @@ def interactive_setup() -> None:
     print_info("   Open config in your editor:  hermes config edit")
 
 
+# --- Agent tools: react / edit / delete (toolset "valse", scoped to this platform) ---
+
+def _valse_tools_available() -> bool:
+    """check_fn: the tools exist only while an adapter is live (fail closed, like a2a)."""
+    return bool(_ACTIVE and _ACTIVE.is_connected)
+
+
+def _tool_args(args: Any) -> dict[str, Any]:
+    return args if isinstance(args, dict) else {}
+
+
+async def _tool_react(args: dict[str, Any], **_: Any) -> str:
+    """valse_react: put the bot's emoji reaction on a VALSE message, or clear its own."""
+    if _ACTIVE is None:
+        return "Error: the VALSE adapter is not connected."
+    a = _tool_args(args)
+    chat, mid, err = _ACTIVE._resolve_msg(str(a.get("message_id") or ""), str(a.get("chat_id") or ""))
+    if err:
+        return f"Error: {err}"
+    if a.get("remove"):
+        if await _ACTIVE._unreact_settled(chat, mid):
+            return f"Removed the bot's reaction on message {mid} (chat {chat})."
+        return ("Error: removal not confirmed — the bot has no reaction there, or the "
+                "confirmation broadcast did not arrive in time.")
+    emoji = str(a.get("emoji") or "").strip()
+    if not emoji:
+        return "Error: 'emoji' is required to set a reaction (e.g. 👍); use remove=true to clear."
+    if await _ACTIVE._react_settled(chat, mid, emoji):
+        return f"Reaction {emoji} set on message {mid} (chat {chat})."
+    return ("Error: reaction not confirmed — VALSE stores one reaction per user per message, "
+            "and the target message may be gone.")
+
+
+async def _tool_edit(args: dict[str, Any], **_: Any) -> str:
+    """valse_edit_message: rewrite a message the bot sent earlier (own messages only)."""
+    if _ACTIVE is None:
+        return "Error: the VALSE adapter is not connected."
+    a = _tool_args(args)
+    text = str(a.get("text") or "")
+    if not text.strip():
+        return "Error: 'text' (the new full message text) is required."
+    # '' defaults to the bot's own last send — the only message it may legally edit.
+    mid_in = str(a.get("message_id") or "").strip() or "last_out"
+    chat, mid, err = _ACTIVE._resolve_msg(mid_in, str(a.get("chat_id") or ""))
+    if err:
+        return f"Error: {err}"
+    if await _ACTIVE._edit_settled(chat, mid, text):
+        return f"Message {mid} edited."
+    return (f"Error: edit of {mid} not confirmed — VALSE only lets the bot edit its own "
+            "messages, and the message must still exist.")
+
+
+async def _tool_delete(args: dict[str, Any], **_: Any) -> str:
+    """valse_delete_message: delete a message the bot sent earlier (own messages only)."""
+    if _ACTIVE is None:
+        return "Error: the VALSE adapter is not connected."
+    a = _tool_args(args)
+    mid_in = str(a.get("message_id") or "").strip() or "last_out"  # '' = the bot's last send
+    chat, mid, err = _ACTIVE._resolve_msg(mid_in, str(a.get("chat_id") or ""))
+    if err:
+        return f"Error: {err}"
+    if await _ACTIVE._delete_settled(chat, mid):
+        return f"Message {mid} deleted."
+    return (f"Error: delete of {mid} not confirmed — the bot can only delete its own "
+            "messages (or they are already gone).")
+
+
+_VALSE_TOOLS = (
+    ("valse_react",
+     "Put the bot's emoji reaction on a VALSE message, or clear its own reaction "
+     "(remove=true). VALSE stores one reaction per user per message.",
+     {
+         "message_id": {"type": "string", "description":
+             "VALSE message id; '' / 'last' = the last inbound message in the chat, "
+             "'last_out' = the bot's last sent message."},
+         "emoji": {"type": "string",
+                   "description": "Reaction emoji, e.g. '👍'. Not needed with remove=true."},
+         "remove": {"type": "boolean",
+                    "description": "true — clear the bot's reaction instead of setting one."},
+         "chat_id": {"type": "string", "description":
+             "Optional; resolved from message_id (or the latest chat) when omitted."},
+     }, ["message_id"]),
+    ("valse_edit_message",
+     "Edit a message the bot previously sent in VALSE (own messages only).",
+     {
+         "message_id": {"type": "string", "description":
+             "Message id; omit or 'last_out' = the bot's last reply."},
+         "text": {"type": "string", "description": "The new full text of the message."},
+         "chat_id": {"type": "string", "description":
+             "Optional; resolved from message_id (or the latest chat) when omitted."},
+     }, ["text"]),
+    ("valse_delete_message",
+     "Delete a message the bot previously sent in VALSE (own messages only).",
+     {
+         "message_id": {"type": "string", "description":
+             "Message id; omit or 'last_out' = the bot's last reply."},
+         "chat_id": {"type": "string", "description":
+             "Optional; resolved from message_id (or the latest chat) when omitted."},
+     }, []),
+)
+
+_TOOL_HANDLERS = {"valse_react": _tool_react, "valse_edit_message": _tool_edit,
+                  "valse_delete_message": _tool_delete}
+
+
 def register(ctx) -> None:
     """Plugin entry point — called by the Hermes plugin system."""
     from . import gateway_env  # env -> GatewayConfig bridge (gateway.config_env)
+    for name, description, properties, required in _VALSE_TOOLS:
+        parameters: dict[str, Any] = {"type": "object", "properties": properties}
+        if required:
+            parameters["required"] = required
+        ctx.register_tool(
+            name=name, toolset="valse",
+            schema={"name": name, "description": description, "parameters": parameters},
+            handler=_TOOL_HANDLERS[name], is_async=True, description=description, emoji="💬",
+            check_fn=_valse_tools_available, default_platforms=("valse",))
     ctx.register_platform(
         name="valse", label="VALSE", adapter_factory=ValseAdapter,
         dashboard_description="Connect Hermes to VALSE Messenger chats and direct messages.",

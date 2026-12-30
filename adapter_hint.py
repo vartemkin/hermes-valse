@@ -12,7 +12,10 @@ PLATFORM_HINT = (
     "images, video, audio and documents are uploaded and delivered as VALSE "
     "media attachments. Long messages are split automatically at 10,000 "
     "characters. File links are unguessable server paths — never paste raw "
-    "media URLs into chat."
+    "media URLs into chat. The bot can also react to messages and edit or "
+    "delete its own earlier messages: valse_react (message_id 'last' = the "
+    "latest inbound message, 'last_out' = the bot's latest reply), "
+    "valse_edit_message and valse_delete_message."
 )
 
 PLATFORM_HINT_TOOL_NOTES = {

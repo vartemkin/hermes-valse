@@ -57,6 +57,17 @@ credentials leave it disabled. The same values can live in
 `config.yaml → platforms.valse.extra` (`api_url`, `bot_email`, `bot_password`,
 `client_id`).
 
+## Agent tools
+
+While connected, the plugin exposes the `valse` toolset (scoped to this
+platform): `valse_react`, `valse_edit_message`, `valse_delete_message`. The
+agent may only touch what the protocol allows — one reaction per user per
+message, own messages editable/deletable. `message_id` aliases: `''`/`last` =
+last inbound, `last_out` = the bot's last send. Unlike core's fire-and-forget
+streaming edits, tool calls await the server's confirmation broadcast
+(`message.updated`/`message.deleted`/`message.reactions`, 10 s), so the agent
+never reports a fake success.
+
 ## Tests
 
 Need a Hermes checkout (for `gateway.*` imports) and its PM test environment:

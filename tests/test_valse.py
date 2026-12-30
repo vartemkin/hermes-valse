@@ -326,6 +326,120 @@ class TestValseReactions:
         assert adapter._reaction_state["m1"] == {"u9": ("👍", "emoji")}  # state kept despite the hook
 
 
+class TestValseAgentTools:
+    """valse_react / valse_edit_message / valse_delete_message: alias resolution plus settle
+    confirmation — the server never acks these ops, its broadcasts are the only receipt."""
+
+    @staticmethod
+    def _go_live(monkeypatch, adapter):
+        import valse_platform.adapter as adapter_mod
+        monkeypatch.setattr(adapter_mod, "_ACTIVE", adapter)
+        return adapter_mod
+
+    @staticmethod
+    async def _await_frame(adapter, frame_type):
+        while True:
+            for frame in adapter._ws.frames:
+                if frame["type"] == frame_type:
+                    return frame
+            await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
+    async def test_react_and_remove_settle_on_reactions_broadcast(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter._my_user_id = "bot1"
+        adapter._ws = _FakeWS()
+        adapter._chat_cache["c1"] = {"name": "c1", "type": "direct"}  # no chats.get side task
+        adapter.handle_message = AsyncMock()
+        await adapter._on_message_new(  # feeds the '' / 'last' alias bookkeeping
+            {"chatId": "c1", "message": {"id": "m1", "senderId": "u9", "messageType": "text",
+                                         "content": "hi"}})
+        adapter_mod = self._go_live(monkeypatch, adapter)
+
+        task = asyncio.create_task(adapter_mod._tool_react({"message_id": "", "emoji": "👍"}))
+        frame = await self._await_frame(adapter, "reaction.set")
+        assert (frame["chatId"], frame["messageId"]) == ("c1", "m1")  # '' resolved to last-in
+        await adapter._dispatch_frame(
+            {"type": "message.reactions", "chatId": "c1", "messageId": "m1",
+             "reactions": [{"reaction": "👍", "kind": "emoji", "userIds": ["u9", "bot1"]}]})
+        assert "Reaction 👍 set" in await task
+        assert not adapter._settlers
+
+        adapter._ws.frames.clear()
+        task = asyncio.create_task(adapter_mod._tool_react({"message_id": "last", "remove": True}))
+        await self._await_frame(adapter, "reaction.remove")
+        await adapter._dispatch_frame(  # summary without the bot = removal confirmed
+            {"type": "message.reactions", "chatId": "c1", "messageId": "m1",
+             "reactions": [{"reaction": "❤️", "kind": "emoji", "userIds": ["u9"]}]})
+        assert "Removed the bot's reaction" in await task
+
+    @pytest.mark.asyncio
+    async def test_edit_and_delete_settle_on_broadcasts(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter._ws = _FakeWS(adapter)
+        result = await adapter.send("c1", "draft")  # the fake ack feeds the last_out alias
+        assert result.message_id in adapter._last_out.values()
+        adapter_mod = self._go_live(monkeypatch, adapter)
+
+        task = asyncio.create_task(adapter_mod._tool_edit({"text": "final"}))  # '' = last_out
+        frame = await self._await_frame(adapter, "message.edit")
+        mid = frame["messageId"]
+        assert "final" in frame["text"]
+        await adapter._dispatch_frame({"type": "message.updated", "chatId": "c1",
+                                       "message": {"id": mid}})
+        assert await task == f"Message {mid} edited."
+
+        task = asyncio.create_task(adapter_mod._tool_delete({}))
+        frame = await self._await_frame(adapter, "message.delete")
+        assert frame["messageIds"] == [mid]
+        await adapter._dispatch_frame({"type": "message.deleted", "chatId": "c1",
+                                       "messageIds": frame["messageIds"]})
+        assert await task == f"Message {mid} deleted."
+        assert not adapter._settlers
+
+    @pytest.mark.asyncio
+    async def test_unconfirmed_ops_report_errors_not_fake_success(self, monkeypatch):
+        import valse_platform.adapter as adapter_mod
+        monkeypatch.setattr(adapter_mod, "_SETTLE_TIMEOUT_S", 0.05)  # no broadcast ever comes
+        adapter = _make_adapter(monkeypatch)
+        adapter._ws = _FakeWS()
+        adapter_mod = self._go_live(monkeypatch, adapter)
+        for report in (await adapter_mod._tool_edit({"message_id": "m7", "chat_id": "c1",
+                                                     "text": "x"}),
+                       await adapter_mod._tool_delete({"message_id": "m7", "chat_id": "c1"})):
+            assert report.startswith("Error:") and "not confirmed" in report
+        assert not adapter._settlers  # waiters cleaned on the timeout path too
+
+    @pytest.mark.asyncio
+    async def test_unresolvable_message_id_fails_without_touching_the_ws(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter._ws = _FakeWS()
+        adapter_mod = self._go_live(monkeypatch, adapter)
+        report = await adapter_mod._tool_react({"message_id": "m404", "emoji": "👍"})
+        assert "unknown chat" in report
+        assert adapter._ws.frames == []
+
+    def test_tools_hide_themselves_while_disconnected(self, monkeypatch):
+        import valse_platform.adapter as adapter_mod
+        for state, expected in ((None, False), (SimpleNamespace(is_connected=True), True),
+                                (SimpleNamespace(is_connected=False), False)):
+            monkeypatch.setattr(adapter_mod, "_ACTIVE", state)
+            assert adapter_mod._valse_tools_available() is expected
+
+    def test_register_wires_the_three_tools_scoped_to_valse(self):
+        import valse_platform.adapter as adapter_mod
+        calls = []
+        ctx = SimpleNamespace(register_tool=lambda **kw: calls.append(kw),
+                              register_platform=lambda **kw: None)
+        adapter_mod.register(ctx)
+        assert sorted(call["name"] for call in calls) == \
+            ["valse_delete_message", "valse_edit_message", "valse_react"]
+        for call in calls:
+            assert call["toolset"] == "valse" and call["default_platforms"] == ("valse",)
+            assert call["handler"] is adapter_mod._TOOL_HANDLERS[call["name"]]
+            assert call["check_fn"] is adapter_mod._valse_tools_available
+
+
 class TestValseStandalone:
     @pytest.mark.asyncio
     async def test_missing_credentials_report_nothing_sent(self, monkeypatch):
