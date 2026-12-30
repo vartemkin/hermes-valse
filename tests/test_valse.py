@@ -419,6 +419,146 @@ class TestValseAgentTools:
         assert "unknown chat" in report
         assert adapter._ws.frames == []
 
+    def test_a_literal_message_id_never_falls_back_to_the_active_chat(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter._active_chat = "c1"
+        adapter._last_in["c1"] = "m1"
+        chat, mid, err = adapter._resolve_msg("m9", "")  # unseen id must not guess c1
+        assert chat is None and "unknown chat" in err
+        assert adapter._resolve_msg("m9", "c7")[:2] == ("c7", "m9")  # an explicit chat still works
+
+    def test_the_most_recently_seen_chat_wins_over_the_first_seen_one(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter._remember_in("c1", "m1")
+        adapter._remember_in("c2", "m2")
+        adapter._remember_in("c1", "m3")  # back to c1: it is the newest chat again
+        for active in ("c1", ""):  # alias fallback must not depend on _active_chat ordering
+            adapter._active_chat = active
+            assert adapter._resolve_msg("last", "")[:2] == ("c1", "m3")
+
+    @pytest.mark.asyncio
+    async def test_updated_frame_without_a_chat_id_keeps_the_known_mapping(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter._remember_msg("m1", "c1")
+        await adapter._on_message_updated({"type": "message.updated", "chatId": "",
+                                           "message": {"id": "m1"}})
+        assert adapter._msg_chat["m1"] == "c1"  # an empty chatId must not clobber it
+
+    @pytest.mark.asyncio
+    async def test_a_different_reaction_on_the_message_does_not_fake_the_receipt(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)  # the lifecycle ✅ broadcast lands on the same message
+        adapter._my_user_id = "bot1"
+        adapter._ws = _FakeWS()
+        adapter._chat_cache["c1"] = {"name": "c1", "type": "direct"}
+        adapter.handle_message = AsyncMock()
+        await adapter._on_message_new(
+            {"chatId": "c1", "message": {"id": "m1", "senderId": "u9", "messageType": "text",
+                                         "content": "hi"}})
+        adapter_mod = self._go_live(monkeypatch, adapter)
+        task = asyncio.create_task(
+            adapter_mod._tool_react({"message_id": "m1", "chat_id": "c1", "emoji": "👍"}))
+        await self._await_frame(adapter, "reaction.set")
+        await adapter._dispatch_frame(  # the bot reacting ✅ is NOT a receipt for our 👍
+            {"type": "message.reactions", "chatId": "c1", "messageId": "m1",
+             "reactions": [{"reaction": "✅", "kind": "emoji", "userIds": ["bot1"]}]})
+        assert not task.done()
+        await adapter._dispatch_frame(
+            {"type": "message.reactions", "chatId": "c1", "messageId": "m1",
+             "reactions": [{"reaction": "👍", "kind": "emoji", "userIds": ["bot1"]}]})
+        assert "Reaction 👍 set" in await task
+
+    @pytest.mark.asyncio
+    async def test_removing_a_reaction_the_bot_never_made_is_not_confirmed(self, monkeypatch):
+        import valse_platform.adapter as adapter_mod
+        monkeypatch.setattr(adapter_mod, "_SETTLE_TIMEOUT_S", 0.05)
+        adapter = _make_adapter(monkeypatch)
+        adapter._my_user_id = "bot1"
+        adapter._ws = _FakeWS()
+        adapter._chat_cache["c1"] = {"name": "c1", "type": "direct"}
+        adapter.handle_message = AsyncMock()
+        await adapter._on_message_new(
+            {"chatId": "c1", "message": {"id": "m1", "senderId": "u9", "messageType": "text",
+                                         "content": "hi"}})
+        await adapter._dispatch_frame(  # u9 reacted; the bot never did
+            {"type": "message.reactions", "chatId": "c1", "messageId": "m1",
+             "reactions": [{"reaction": "👍", "kind": "emoji", "userIds": ["u9"]}]})
+        adapter_mod = self._go_live(monkeypatch, adapter)
+        report = await adapter_mod._tool_react({"message_id": "m1", "chat_id": "c1", "remove": True})
+        assert report.startswith("Error:") and "not confirmed" in report
+
+    @pytest.mark.asyncio
+    async def test_remove_accepts_real_booleans_not_only_their_truthiness(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter._my_user_id = "bot1"
+        adapter._ws = _FakeWS()
+        adapter._chat_cache["c1"] = {"name": "c1", "type": "direct"}
+        adapter.handle_message = AsyncMock()
+        await adapter._on_message_new(
+            {"chatId": "c1", "message": {"id": "m1", "senderId": "u9", "messageType": "text",
+                                         "content": "hi"}})
+        adapter_mod = self._go_live(monkeypatch, adapter)
+        task = asyncio.create_task(adapter_mod._tool_react(
+            {"message_id": "m1", "chat_id": "c1", "emoji": "👍", "remove": "false"}))
+        frame = await self._await_frame(adapter, "reaction.set")  # "false" must not remove
+        assert frame["reaction"] == "👍"
+        assert not any(f["type"] == "reaction.remove" for f in adapter._ws.frames)
+        await adapter._dispatch_frame(
+            {"type": "message.reactions", "chatId": "c1", "messageId": "m1",
+             "reactions": [{"reaction": "👍", "kind": "emoji", "userIds": ["bot1"]}]})
+        assert "Reaction 👍 set" in await task
+        task = asyncio.create_task(
+            adapter_mod._tool_react({"message_id": "m1", "chat_id": "c1", "remove": "true"}))
+        await self._await_frame(adapter, "reaction.remove")
+        await adapter._dispatch_frame(
+            {"type": "message.reactions", "chatId": "c1", "messageId": "m1", "reactions": []})
+        assert "Removed the bot's reaction" in await task
+
+    @pytest.mark.asyncio
+    async def test_session_teardown_fails_waiting_tools_rather_than_killing_the_turn(self, monkeypatch):
+        # _ws_loop/_teardown cancel pending waiters; _settle_send must turn that into an honest
+        # error string — a raw CancelledError is a BaseException and core dispatch only catches
+        # Exception, so it would take down the whole agent turn.
+        adapter = _make_adapter(monkeypatch)
+        adapter._ws = _FakeWS(adapter)
+        result = await adapter.send("c1", "draft")
+        adapter_mod = self._go_live(monkeypatch, adapter)
+        task = asyncio.create_task(
+            adapter_mod._tool_delete({"message_id": result.message_id, "chat_id": "c1"}))
+        await self._await_frame(adapter, "message.delete")
+        adapter._drop_waiters()
+        report = await task
+        assert report.startswith("Error:") and "not confirmed" in report
+        assert not adapter._settlers
+
+    @pytest.mark.asyncio
+    async def test_unauthorized_inbound_does_not_retarget_the_aliases(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter.set_authorization_check(lambda sender, *rest: sender == "u9")
+        adapter._ws = _FakeWS()
+        adapter._chat_cache.update({"c1": {"name": "c1", "type": "direct"},
+                                    "c2": {"name": "c2", "type": "direct"}})
+        adapter.handle_message = AsyncMock()
+        for chat, sender, mid in (("c1", "u9", "m1"), ("c2", "u10", "m2")):
+            await adapter._on_message_new({"chatId": chat, "message": {
+                "id": mid, "senderId": sender, "messageType": "text", "content": "hi"}})
+        assert adapter._active_chat == "c1" and adapter._last_in == {"c1": "m1"}
+        adapter_mod = self._go_live(monkeypatch, adapter)
+        task = asyncio.create_task(adapter_mod._tool_react({"message_id": "", "emoji": "👀"}))
+        frame = await self._await_frame(adapter, "reaction.set")
+        assert (frame["chatId"], frame["messageId"]) == ("c1", "m1")  # not the drop-in's c2/m2
+        adapter._drop_waiters()
+        assert "not confirmed" in await task
+
+    @pytest.mark.asyncio
+    async def test_oversized_edit_is_refused_before_the_socket(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter._ws = _FakeWS(adapter)
+        await adapter.send("c1", "draft")  # feed the last_out alias
+        adapter_mod = self._go_live(monkeypatch, adapter)
+        report = await adapter_mod._tool_edit({"text": "x" * (wire.MAX_TEXT_LEN + 1)})
+        assert report.startswith("Error:") and "Shorten it" in report
+        assert not any(f["type"] == "message.edit" for f in adapter._ws.frames)
+
     def test_tools_hide_themselves_while_disconnected(self, monkeypatch):
         import valse_platform.adapter as adapter_mod
         for state, expected in ((None, False), (SimpleNamespace(is_connected=True), True),

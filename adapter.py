@@ -75,6 +75,7 @@ _REACTION_STATE_MAX = 512
 _SETTLE_TIMEOUT_S = 10.0
 # Cap for the message_id -> chat alias map (last_in/last_out are per-chat, naturally bounded).
 _TRACK_MAX = 1024
+_TRUTHY = ("true", "1", "yes", "on")  # boolean-ish tool args: models send "false" as strings
 
 
 def _creds(config: PlatformConfig) -> tuple[str, str, str, str]:
@@ -212,8 +213,12 @@ class ValseAdapter(BasePlatformAdapter):
             if not fut.done():
                 fut.cancel()
         self._pending_acks.clear()
-        for waiters in self._settlers.values():  # tool calls waiting on a broadcast that
-            for _, fut in waiters:               # can never arrive on a dead WS fail fast
+        self._drop_waiters()
+
+    def _drop_waiters(self) -> None:
+        """Settle waiters can never be satisfied by a dead session — fail the tools fast."""
+        for waiters in self._settlers.values():
+            for _, fut in waiters:
                 if not fut.done():
                     fut.cancel()
         self._settlers.clear()
@@ -244,6 +249,7 @@ class ValseAdapter(BasePlatformAdapter):
             except Exception as exc:
                 self._reject_handshake(exc)
                 logger.warning("VALSE WS error: %s — reconnecting in %.0fs", exc, delay)
+            self._drop_waiters()  # broadcasts for in-flight tool ops died with this session
             if self._closing:
                 return
             await asyncio.sleep(delay + delay * _RECONNECT_JITTER * random.random())
@@ -337,14 +343,18 @@ class ValseAdapter(BasePlatformAdapter):
             return
         if msg.sender_id == self._my_user_id or self._dedup.is_duplicate(msg.id):
             return  # self-filter (§6) + redelivery dedup
-        self._remember_in(msg.chat_id, msg.id)
         cached = self._chat_cache.get(msg.chat_id)
         if cached is None:
             asyncio.create_task(self._refresh_chats())  # next message gets the real type
         chat_type = _CHAT_TYPE.get((cached or {}).get("type", ""), "dm")
+        authorized = self._is_sender_authorized(msg.sender_id, chat_type, msg.chat_id)
+        if authorized is True:
+            # Aliases follow only chats we act on: an unapproved drop-in (stranger DM, group
+            # noise) must not retarget the agent's '' / last / last_out defaults.
+            self._remember_in(msg.chat_id, msg.id)
         media_urls, media_types = [], []
         # The fetch spends the bot's token and disk on a sender-chosen file: explicit True only (§8.2).
-        if msg.media_url and self._is_sender_authorized(msg.sender_id, chat_type, msg.chat_id) is True:
+        if msg.media_url and authorized is True:
             media_urls, media_types = await self._fetch_attachment(msg)
         text = msg.content or ""
         if not text and not media_urls:
@@ -373,7 +383,11 @@ class ValseAdapter(BasePlatformAdapter):
         if len(self._reaction_state) >= _REACTION_STATE_MAX and message_id not in self._reaction_state:
             self._reaction_state.pop(next(iter(self._reaction_state)), None)  # drop the oldest entry
         previous, self._reaction_state[message_id] = self._reaction_state.get(message_id, {}), current
-        self._resolve_settlers("react" if self._my_user_id in current else "unreact", message_id)
+        bot = current.get(self._my_user_id)
+        if bot is not None:
+            self._resolve_settlers(f"react:{bot[0]}", message_id)  # only the requested emoji settles
+        elif self._my_user_id in previous:
+            self._resolve_settlers("unreact", message_id)          # present before, gone now
         handler = self._reaction_handler
         if handler is None:
             return
@@ -394,7 +408,9 @@ class ValseAdapter(BasePlatformAdapter):
         """Settle receipt for message.edit (protocol.ts:272) — no core event needed."""
         message_id = str((frame.get("message") or {}).get("id") or "")
         if message_id:
-            self._remember_msg(message_id, str(frame.get("chatId") or ""))
+            chat_id = str(frame.get("chatId") or "")
+            if chat_id:  # an empty chatId must not clobber a mapping we already got right
+                self._remember_msg(message_id, chat_id)
             self._resolve_settlers("edit", message_id)
 
     async def _on_message_deleted(self, frame: dict[str, Any]) -> None:
@@ -612,11 +628,13 @@ class ValseAdapter(BasePlatformAdapter):
 
     def _remember_in(self, chat_id: str, message_id: str) -> None:
         self._active_chat = chat_id
+        self._last_in.pop(chat_id, None)  # pop+set keeps dict order = recency, not first-sight
         self._last_in[chat_id] = message_id
         self._remember_msg(message_id, chat_id)
 
     def _remember_out(self, chat_id: str, message_id: str) -> None:
         if chat_id and message_id:
+            self._last_out.pop(chat_id, None)
             self._last_out[chat_id] = message_id
             self._remember_msg(message_id, chat_id)
 
@@ -644,10 +662,12 @@ class ValseAdapter(BasePlatformAdapter):
             if not mid:
                 return None, None, f"the bot has not sent anything in chat {chat or '?'} yet"
             return chat, mid, ""
-        chat = chat_id or self._msg_chat.get(message_id) or self._active_chat
+        # A literal id only resolves through the seen-messages map: guessing the latest chat
+        # would silently act on some other chat's equally-named nothing.
+        chat = chat_id or self._msg_chat.get(message_id, "")
         if not chat:
             return None, None, (f"unknown chat for message {message_id} — pass chat_id "
-                                "(the bot's regular chat is filled in automatically)")
+                                "(or use 'last' / 'last_out' for the current chat)")
         return chat, message_id, ""
 
     def _resolve_settlers(self, kind: str, message_id: str) -> None:
@@ -668,7 +688,16 @@ class ValseAdapter(BasePlatformAdapter):
             await self._ws.send_json(frame)
             await asyncio.wait_for(fut, _SETTLE_TIMEOUT_S)
             return True
-        except Exception as exc:  # timeout, dead WS, or teardown cancelling us
+        except asyncio.CancelledError:
+            # _drop_waiters/_teardown cancelled our waiter: that is an honest failure, not a
+            # lie of success — but a cancellation of the CALLING task (turn stop) must keep
+            # propagating, or we would silently swallow the agent's cancellation.
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise
+            logger.debug("VALSE: %s of %s cancelled by session teardown", kind, message_id)
+            return False
+        except Exception as exc:  # timeout, or a dead WS refusing the send
             logger.debug("VALSE: %s of %s unconfirmed (%s)", kind, message_id, type(exc).__name__)
             return False
         finally:
@@ -679,8 +708,10 @@ class ValseAdapter(BasePlatformAdapter):
 
     async def _edit_settled(self, chat_id: str, message_id: str, content: str) -> bool:
         frame = {"type": "message.edit", "chatId": chat_id, "messageId": message_id,
-                 "text": self.format_message(content)[:wire.MAX_TEXT_LEN]}
-        if not wire.fits_wire(frame):
+                 "text": self.format_message(content)}
+        # No silent [:10k] truncation here: the agent asked for THIS text; if it does not
+        # fit, that is an error it must hear about, not a mangled message it thinks landed.
+        if len(frame["text"]) > wire.MAX_TEXT_LEN or not wire.fits_wire(frame):
             return False
         return await self._settle_send(frame, "edit", message_id)
 
@@ -691,7 +722,7 @@ class ValseAdapter(BasePlatformAdapter):
     async def _react_settled(self, chat_id: str, message_id: str, emoji: str) -> bool:
         return await self._settle_send({"type": "reaction.set", "chatId": chat_id,
                                         "messageId": message_id, "reaction": emoji},
-                                       "react", message_id)
+                                       f"react:{emoji}", message_id)
 
     async def _unreact_settled(self, chat_id: str, message_id: str) -> bool:
         return await self._settle_send({"type": "reaction.remove", "chatId": chat_id,
@@ -884,7 +915,8 @@ async def _tool_react(args: dict[str, Any], **_: Any) -> str:
     chat, mid, err = _ACTIVE._resolve_msg(str(a.get("message_id") or ""), str(a.get("chat_id") or ""))
     if err:
         return f"Error: {err}"
-    if a.get("remove"):
+    remove = a.get("remove")  # models emit "false" strings for booleans: truthiness would act
+    if remove is True or str(remove).strip().lower() in _TRUTHY:
         if await _ACTIVE._unreact_settled(chat, mid):
             return f"Removed the bot's reaction on message {mid} (chat {chat})."
         return ("Error: removal not confirmed — the bot has no reaction there, or the "
@@ -906,6 +938,9 @@ async def _tool_edit(args: dict[str, Any], **_: Any) -> str:
     text = str(a.get("text") or "")
     if not text.strip():
         return "Error: 'text' (the new full message text) is required."
+    if len(text) > wire.MAX_TEXT_LEN:
+        return (f"Error: VALSE caps one message at {wire.MAX_TEXT_LEN} characters — "
+                f"this text is {len(text)} long. Shorten it or send a new message instead.")
     # '' defaults to the bot's own last send — the only message it may legally edit.
     mid_in = str(a.get("message_id") or "").strip() or "last_out"
     chat, mid, err = _ACTIVE._resolve_msg(mid_in, str(a.get("chat_id") or ""))
