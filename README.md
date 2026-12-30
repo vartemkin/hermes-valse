@@ -9,14 +9,25 @@ not a token.
 Layout mirrors the bundled platform plugins (`plugins/platforms/<name>/`):
 
 ```
-__init__.py      register(ctx) entry point
-adapter.py       ValseAdapter: WS handshake, reconnect, send/receive, media
-valse_client.py  REST client (login, upload/download)
-valse_wire.py    wire parsing/guards (frames, media-path validation)
-gateway_env.py   env -> gateway config bridge (EnvCred rows, AUTHZ env names)
-adapter_hint.py  platform hint strings for the agent prompt
-plugin.yaml      manifest (kind: platform, requires_env)
-tests/           pytest suite (runs against a sibling hermes checkout)
+__init__.py       exports register(ctx)
+registration.py   platform + tool registration
+adapter.py        ValseAdapter: lifecycle, reconnect, receive, send
+standalone.py     out-of-process (cron) delivery
+tools.py          agent tools: react / edit / delete
+ws_session.py     frame reading + handshake (adapter and standalone)
+valse_client.py   HTTP session: login, upload, download, WS connect
+valse_wire.py     protocol: limits, parsers, outbound frame builders
+confirmations.py  message.ack and broadcast waiters
+history.py        message -> chat tracking, 'last' / 'last_out' aliases
+reactions.py      reaction snapshot diffing
+chats.py          chat name/type cache
+media.py          inbound attachment caching
+settings.py       credentials, switches, requirement checks
+setup_wizard.py   interactive setup
+gateway_env.py    env -> gateway config bridge (EnvCred rows, AUTHZ env names)
+adapter_hint.py   platform hint strings for the agent prompt
+plugin.yaml       manifest (kind: platform, requires_env)
+tests/            pytest suite (runs against a sibling hermes checkout)
 ```
 
 ## Install into a Hermes home

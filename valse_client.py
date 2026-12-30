@@ -9,7 +9,6 @@ an auth failure makes the next ``login()`` fetch a fresh one.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from typing import Any, Optional
 
@@ -55,12 +54,15 @@ class ValseClient:
                     json={"email": self.email, "password": self.password}) as resp:
                 status = resp.status
                 body = await resp.json(content_type=None) if status == 200 else {}
-        except aiohttp.ClientError as exc:
-            raise wire.ValseError("connect_failed", f"VALSE login network error: {exc}") from exc
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:  # ValueError: not JSON
+            raise wire.ValseError(
+                "connect_failed", f"VALSE login network error: {_describe(exc)}") from exc
         token = body.get("token") if isinstance(body, dict) else None
         if status != 200 or not isinstance(token, str) or not token:
             # status only (HX017): an error body could echo the account name.
-            raise wire.ValseError("auth_failed", f"VALSE login failed (HTTP {status})")
+            transient = status == 429 or status >= 500
+            raise wire.ValseError("connect_failed" if transient else "auth_failed",
+                                  f"VALSE login failed (HTTP {status})")
         self.token = token
         return token
 
@@ -85,8 +87,8 @@ class ValseClient:
                     timeout=aiohttp.ClientTimeout(total=_UPLOAD_TIMEOUT_TOTAL)) as resp:
                 status = resp.status
                 body = await resp.json(content_type=None) if status < 400 else {}
-        except (aiohttp.ClientError, ValueError) as exc:
-            logger.warning("VALSE upload of %s failed: %s", filename[:80], exc)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+            logger.warning("VALSE upload of %s failed: %s", filename[:80], _describe(exc))
             return None
         if status >= 400:
             logger.warning("VALSE upload %s -> HTTP %s", filename[:80], status)  # no body: HX017
@@ -102,13 +104,9 @@ class ValseClient:
             return None
         try:
             async with self._session.get(f"{self.api_url}/messenger/data{media_url}") as resp:
-                if resp.status >= 400:
-                    logger.warning("VALSE media download -> HTTP %s", resp.status)
-                    return None
-                return await read_httpx_body_with_limit(
-                    resp, media_type="attachment", body=resp.content.iter_chunked(_CHUNK))
-        except (aiohttp.ClientError, ValueError) as exc:  # ValueError: over the media cap
-            logger.warning("VALSE media download failed: %s", exc)
+                return await _read_attachment(resp, "media download")
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:  # ValueError: over the cap
+            logger.warning("VALSE media download failed: %s", _describe(exc))
             return None
 
     async def fetch_remote(self, url: str) -> Optional[bytes]:
@@ -122,24 +120,25 @@ class ValseClient:
             return None
         try:
             async with ssrf_checked_aiohttp_get(self._session, url) as resp:
-                if resp.status >= 400:
-                    logger.warning("VALSE remote media fetch -> HTTP %s", resp.status)
-                    return None
-                return await read_httpx_body_with_limit(
-                    resp, media_type="attachment", body=resp.content.iter_chunked(_CHUNK))
-        except (aiohttp.ClientError, ConnectionError, RuntimeError, ValueError) as exc:
+                return await _read_attachment(resp, "remote media fetch")
+        except (aiohttp.ClientError, ConnectionError, RuntimeError,
+                TimeoutError, ValueError) as exc:
             # RuntimeError: disconnect raced this send and closed the session mid-fetch.
-            logger.warning("VALSE remote media fetch failed: %s", exc)
+            logger.warning("VALSE remote media fetch failed: %s", _describe(exc))
             return None
 
     def _bearer(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.token}"}
 
 
-def loads_frame(raw: Any) -> Optional[dict]:
-    """Decode one WS text payload; a non-object frame is unparseable, not fatal."""
-    try:
-        frame = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+def _describe(exc: BaseException) -> str:
+    return str(exc) or type(exc).__name__  # a bare TimeoutError has no message
+
+
+async def _read_attachment(resp: Any, operation: str) -> Optional[bytes]:
+    """The response body under the core media cap, or ``None`` on an HTTP error status."""
+    if resp.status >= 400:
+        logger.warning("VALSE %s -> HTTP %s", operation, resp.status)
         return None
-    return frame if isinstance(frame, dict) else None
+    return await read_httpx_body_with_limit(
+        resp, media_type="attachment", body=resp.content.iter_chunked(_CHUNK))

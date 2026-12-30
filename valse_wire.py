@@ -1,9 +1,7 @@
-"""VALSE wire models: inbound JSON frames are parsed here, at the boundary.
+"""VALSE wire protocol: inbound parsing and outbound frame builders (BOT_GUIDE §4-§8).
 
-The gateway speaks JSON over one WebSocket (BOT_GUIDE §4-§8): every inbound frame is
-parsed into a frozen dataclass before the adapter sees it, so the adapter never
-touches raw wire dicts. Parsers return ``None`` for shapes we cannot trust rather
-than raising, so one malformed frame never kills the receive loop.
+Parsers return ``None`` for shapes we cannot trust rather than raising, so one
+malformed frame never kills the receive loop.
 """
 
 from __future__ import annotations
@@ -15,18 +13,19 @@ from typing import Any, Optional
 
 PROTOCOL_VERSION = 2  # accepted range 1..2; we speak the newest
 
-# Field ceilings enforced by the server (config.ts:61-63) — sending over them is refused.
+# Ceilings enforced by the server (config.ts:61-63, index.ts:63-65).
 MAX_TEXT_LEN = 10_000
 MAX_MEDIA_URL_LEN = 2_048
 MAX_METADATA_BYTES = 32 * 1024
+MAX_FRAME_BYTES = 512 * 1024
 
-# session.error codes whose only sane reaction is "the cached JWT is dead" (§3, §11.2).
+# session.error codes meaning "the cached JWT is dead" (§3, §11.2).
 AUTH_ERROR_CODES = frozenset({"unauthenticated", "auth_failed"})
 # Codes no retry can fix: the adapter must stop reconnecting and escalate.
 FATAL_ERROR_CODES = frozenset({"protocol_unsupported"})
 
-# mediaUrl is a storage-relative path issued by the server (§8.2); it is pasted into a
-# GET path, so dot segments or anything naming another endpoint are rejected outright.
+# mediaUrl is a storage-relative path pasted into a GET path, so anything naming
+# another endpoint is rejected outright (dot segments are checked separately).
 _MEDIA_PATH = re.compile(r"/[A-Za-z0-9_@.-]+(?:/[A-Za-z0-9_@.-]+)*")
 
 
@@ -55,39 +54,49 @@ class WireMessage:
 
 @dataclass(frozen=True)
 class MediaAttachment:
-    """Outbound pair (upload response -> ``message.send``): the server-HMAC'd ``file``
-    object must travel VERBATIM into ``metadata.media`` — any change fails ``sig``
-    verification and the message is not sent at all (§8.1)."""
+    """Upload response pair. The server-HMAC'd ``media`` object must travel VERBATIM into
+    ``metadata.media``: any change fails ``sig`` verification (§8.1)."""
 
     media_url: str
     media: dict
 
 
+# --- Inbound parsing ---
+
+def loads_frame(raw: Any) -> Optional[dict]:
+    """Decode one WS text payload; a non-object frame is unparseable, not fatal."""
+    try:
+        frame = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return frame if isinstance(frame, dict) else None
+
+
 def is_media_path(url: Any) -> bool:
     """A server-issued storage path safe to append to ``{API}/messenger/data``.
 
-    The class allows dots (``9f2c9b.png``), so ``.``/``..`` segments are excluded
-    separately — ``/media/../../etc/passwd`` would otherwise fullmatch."""
+    The pattern allows dots (``9f2c9b.png``), so ``.``/``..`` segments are excluded
+    separately: ``/media/../../etc/passwd`` would otherwise fullmatch."""
     return (isinstance(url, str) and len(url) <= MAX_MEDIA_URL_LEN
             and bool(_MEDIA_PATH.fullmatch(url))
-            and not any(seg in (".", "..") for seg in url.split("/")))
+            and not any(segment in (".", "..") for segment in url.split("/")))
 
 
 def parse_wire_message(raw: Any, chat_id: str = "") -> Optional[WireMessage]:
     if not isinstance(raw, dict):
         return None
-    msg_id, sender_id = _text(raw.get("id")), _text(raw.get("senderId"))
-    if not msg_id or not sender_id:
+    message_id, sender_id = _text(raw.get("id")), _text(raw.get("senderId"))
+    if not message_id or not sender_id:
         return None
-    media, meta = raw.get("mediaUrl"), raw.get("metadata")
+    content, media_url, metadata = raw.get("content"), raw.get("mediaUrl"), raw.get("metadata")
     return WireMessage(
-        id=msg_id,
+        id=message_id,
         chat_id=_text(raw.get("chatId")) or chat_id,
         sender_id=sender_id,
         message_type=_text(raw.get("messageType")) or "text",
-        content=raw["content"] if isinstance(raw.get("content"), str) else "",
-        media_url=media if is_media_path(media) else None,
-        metadata=meta if isinstance(meta, dict) else {},
+        content=content if isinstance(content, str) else "",
+        media_url=media_url if is_media_path(media_url) else None,
+        metadata=metadata if isinstance(metadata, dict) else {},
         reply_to_message_id=_text(raw.get("replyToMessageId")) or None,
     )
 
@@ -117,22 +126,58 @@ def parse_chat(raw: Any) -> Optional[dict]:
     if not chat_id:
         return None
     kind = _text(raw.get("chatType")) or _text(raw.get("type")) or "direct"
-    name = _text(raw.get("name")) or " ".join(
-        p for p in (_text(raw.get("firstName")), _text(raw.get("lastName"))) if p)
-    return {"id": chat_id, "name": name, "type": kind}
-
-
-def ws_url(api_url: str) -> str:
-    """http(s) API base -> ws(s) + /messenger/ws (BOT_GUIDE §4; /api/v1 is inside the base)."""
-    return re.sub(r"^http", "ws", api_url, count=1) + "/messenger/ws"
-
-
-def fits_wire(payload: dict) -> bool:
-    """The frame must stay under the 512 KB JSON ceiling (index.ts:63-65)."""
-    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) <= 512 * 1024
+    full_name = " ".join(
+        part for part in (_text(raw.get("firstName")), _text(raw.get("lastName"))) if part)
+    return {"id": chat_id, "name": _text(raw.get("name")) or full_name, "type": kind}
 
 
 def _text(value: Any) -> str:
     if isinstance(value, str):
         return value
     return "" if value is None else str(value)
+
+
+# --- Outbound ---
+
+def ws_url(api_url: str) -> str:
+    """http(s) API base -> ws(s) + /messenger/ws (§4; /api/v1 is inside the base)."""
+    return re.sub(r"^http", "ws", api_url, count=1) + "/messenger/ws"
+
+
+def fits_wire(payload: dict) -> bool:
+    """The frame must stay under the server's JSON ceiling."""
+    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) <= MAX_FRAME_BYTES
+
+
+def session_hello(client_id: str, token: str) -> dict[str, Any]:
+    return {"type": "session.hello", "protocol": PROTOCOL_VERSION,
+            "clientId": client_id, "token": token}
+
+
+def chats_get() -> dict[str, Any]:
+    return {"type": "chats.get"}
+
+
+def chat_typing(chat_id: str) -> dict[str, Any]:
+    return {"type": "chat.typing", "chatId": chat_id, "active": True}
+
+
+def message_send(client_msg_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "message.send", "clientMsgId": client_msg_id, **payload}
+
+
+def message_edit(chat_id: str, message_id: str, text: str) -> dict[str, Any]:
+    return {"type": "message.edit", "chatId": chat_id, "messageId": message_id, "text": text}
+
+
+def message_delete(chat_id: str, message_id: str) -> dict[str, Any]:
+    # protocol.ts:208: an ARRAY. A singular "messageId" is invalid_payload server-side.
+    return {"type": "message.delete", "chatId": chat_id, "messageIds": [message_id]}
+
+
+def reaction_set(chat_id: str, message_id: str, emoji: str) -> dict[str, Any]:
+    return {"type": "reaction.set", "chatId": chat_id, "messageId": message_id, "reaction": emoji}
+
+
+def reaction_remove(chat_id: str, message_id: str) -> dict[str, Any]:
+    return {"type": "reaction.remove", "chatId": chat_id, "messageId": message_id}
