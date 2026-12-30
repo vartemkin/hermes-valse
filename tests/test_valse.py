@@ -1,0 +1,258 @@
+"""Tests for the VALSE Messenger gateway adapter (out-of-tree plugin repo).
+
+The package is imported as ``valse_platform`` — set up by conftest; the real Hermes
+loader uses a hash-derived synthetic namespace, so tests must not hardcode an
+absolute ``plugins.platforms...`` import either."""
+import asyncio
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from gateway.config import Platform, PlatformConfig
+from valse_platform import valse_wire as wire
+
+_VALSE_ENV = ("VALSE_API_URL", "VALSE_BOT_EMAIL", "VALSE_BOT_PASSWORD", "VALSE_CLIENT_ID",
+              "VALSE_HOME_CHANNEL", "VALSE_HOME_CHANNEL_NAME", "VALSE_ALLOWED_USERS",
+              "VALSE_ALLOW_ALL_USERS")
+
+
+def _clear_valse_env(monkeypatch):
+    for name in _VALSE_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _make_adapter(monkeypatch, **extra):
+    _clear_valse_env(monkeypatch)
+    monkeypatch.setenv("VALSE_API_URL", "https://valse.example.com/api/v1")
+    monkeypatch.setenv("VALSE_BOT_EMAIL", "bot-hermes@bot.local")
+    monkeypatch.setenv("VALSE_BOT_PASSWORD", "secret")
+    from valse_platform.adapter import ValseAdapter
+
+    cfg = PlatformConfig(enabled=True, extra={
+        "api_url": "https://valse.example.com/api/v1",
+        "bot_email": "bot-hermes@bot.local",
+        "bot_password": "secret",
+        **extra,
+    })
+    adapter = ValseAdapter(cfg)
+    adapter.set_authorization_check(lambda *args, **kwargs: True)  # the runner wires one at startup
+    return adapter
+
+
+class _FakeWS:
+    """Records outbound frames; with an adapter attached it answers each message.send
+    with a matching message.ack, exactly as the receive loop would."""
+
+    def __init__(self, adapter=None):
+        self.frames = []
+        self._adapter = adapter
+
+    async def send_json(self, frame):
+        self.frames.append(frame)
+        cid = frame.get("clientMsgId")
+        if self._adapter is not None and frame.get("type") == "message.send" and cid:
+            await self._adapter._on_message_ack(
+                {"type": "message.ack", "clientMsgId": cid, "messageId": f"srv-{len(self.frames)}"})
+
+
+class TestValseConfigLoading:
+    """An out-of-tree platform is unknown to core until user-plugin discovery loads it,
+    so stage a scratch HERMES_HOME with this repo mounted at ``plugins/platforms/valse``
+    and enabled in config.yaml — exactly the docker-compose layout."""
+
+    @staticmethod
+    def _stage_home(tmp_path, monkeypatch):
+        dest = tmp_path / "plugins" / "platforms" / "valse"
+        dest.mkdir(parents=True)
+        repo = Path(wire.__file__).parent  # this checkout's package dir
+        for name in ("__init__.py", "adapter.py", "adapter_hint.py", "gateway_env.py",
+                     "plugin.yaml", "valse_client.py", "valse_wire.py"):
+            shutil.copyfile(repo / name, dest / name)
+        (tmp_path / "config.yaml").write_text("plugins:\n  enabled:\n    - platforms/valse\n")
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    def test_staged_plugin_enables_from_env(self, tmp_path, monkeypatch):
+        _clear_valse_env(monkeypatch)
+        self._stage_home(tmp_path, monkeypatch)
+        monkeypatch.setenv("VALSE_API_URL", "https://valse.example.com/api/v1")
+        monkeypatch.setenv("VALSE_BOT_EMAIL", "bot-hermes@bot.local")
+        monkeypatch.setenv("VALSE_BOT_PASSWORD", "secret")
+        monkeypatch.setenv("VALSE_CLIENT_ID", "hermes-bot")
+        monkeypatch.setenv("VALSE_HOME_CHANNEL", "chat_1")
+        monkeypatch.setenv("VALSE_HOME_CHANNEL_NAME", "Home")
+        from gateway.config import GatewayConfig, _apply_env_overrides
+        from gateway.platform_registry import platform_registry
+        from hermes_cli.plugins import discover_plugins
+
+        discover_plugins()
+        assert platform_registry.is_registered("valse")
+        config = GatewayConfig()
+        _apply_env_overrides(config)
+        assert Platform("valse") in config.platforms
+        vc = config.platforms[Platform("valse")]
+        assert vc.enabled is True
+        assert vc.extra["api_url"] == "https://valse.example.com/api/v1"
+        assert vc.extra["bot_email"] == "bot-hermes@bot.local"
+        assert vc.extra["bot_password"] == "secret"
+        assert vc.extra["client_id"] == "hermes-bot"
+        home = config.get_home_channel(Platform("valse"))
+        assert home is not None
+        assert home.chat_id == "chat_1"
+        assert home.name == "Home"
+
+    def test_partial_credentials_do_not_enable(self, monkeypatch):
+        _clear_valse_env(monkeypatch)
+        monkeypatch.setenv("VALSE_API_URL", "https://valse.example.com/api/v1")
+        monkeypatch.setenv("VALSE_BOT_EMAIL", "bot-hermes@bot.local")
+        from gateway.config import GatewayConfig, _apply_env_overrides
+
+        config = GatewayConfig()
+        _apply_env_overrides(config)
+        assert "valse" not in {p.value for p in config.platforms}
+
+
+class TestValseWire:
+    def test_ws_url_from_api_base(self):
+        assert wire.ws_url("https://web.valse.me/api/v1") == "wss://web.valse.me/api/v1/messenger/ws"
+
+    def test_media_path_guard(self):
+        assert wire.is_media_path("/media/user-1/9f2c9b.png")
+        assert not wire.is_media_path("https://evil.example/x.png")
+        assert not wire.is_media_path("/media/../../etc/passwd")
+        assert not wire.is_media_path(None)
+
+    def test_upload_file_keeps_signed_object_verbatim(self):
+        file_obj = {"id": "f1", "url": "/media/u1/uuid.png", "kind": "image",
+                    "name": "pic.png", "mimeType": "image/png", "sig": "hmac"}
+        att = wire.parse_upload_file({"success": True, "file": file_obj})
+        assert att is not None and att.media_url == "/media/u1/uuid.png"
+        assert att.media == file_obj
+        assert wire.parse_upload_file({"success": True, "file": {"url": "https://evil/x"}}) is None
+
+    def test_wire_message_falls_back_to_frame_chat_id(self):
+        msg = wire.parse_wire_message({"id": "m1", "senderId": "u1", "content": "hi"}, "c1")
+        assert msg is not None and msg.chat_id == "c1"
+        assert wire.parse_wire_message({"senderId": "u1", "content": "hi"}, "c1") is None
+
+
+class TestValseSend:
+    @pytest.mark.asyncio
+    async def test_send_splits_at_server_ceiling(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter._ws = _FakeWS(adapter)
+        result = await adapter.send("chat1", "x" * 12_000, reply_to="r1")
+        assert result.success
+        sends = [f for f in adapter._ws.frames if f["type"] == "message.send"]
+        assert len(sends) == 2
+        assert all(len(f["text"]) <= wire.MAX_TEXT_LEN for f in sends)
+        assert sends[0]["replyToMessageId"] == "r1"
+        assert "replyToMessageId" not in sends[1]
+        assert sends[0]["clientMsgId"] != sends[1]["clientMsgId"]
+
+    @pytest.mark.asyncio
+    async def test_media_send_carries_the_signed_pair_verbatim(self, monkeypatch, tmp_path):
+        adapter = _make_adapter(monkeypatch)
+        adapter._ws = _FakeWS(adapter)
+        signed = {"id": "f1", "url": "/media/u1/uuid.png", "kind": "image",
+                  "name": "pic.png", "mimeType": "image/png", "sig": "hmac"}
+        att = wire.MediaAttachment(media_url="/media/u1/uuid.png", media=signed)
+        adapter._client = SimpleNamespace(upload=AsyncMock(return_value=att))
+        path = tmp_path / "pic.png"
+        path.write_bytes(b"png-bytes")
+        result = await adapter.send_image_file("chat1", str(path), caption="look")
+        assert result.success
+        frame = adapter._ws.frames[0]
+        assert frame["messageType"] == "image" and frame["mediaUrl"] == "/media/u1/uuid.png"
+        assert frame["metadata"]["media"] == signed  # any edit fails the server sig check
+        assert frame["text"] == "look"
+
+    @pytest.mark.asyncio
+    async def test_session_error_in_reply_to_refuses_the_send(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        ws = _FakeWS()  # no auto-ack: the refusal comes through session.error
+        adapter._ws = ws
+        task = asyncio.create_task(adapter._send_and_ack({"chatId": "c1", "text": "hi"}))
+        while not ws.frames:
+            await asyncio.sleep(0)
+        cid = ws.frames[0]["clientMsgId"]
+        await adapter._on_session_error(
+            {"type": "session.error", "code": "not_found", "message": "x", "inReplyTo": cid})
+        result = await task
+        assert not result.success
+        assert "not_found" in result.error
+
+
+class TestValseInbound:
+    @pytest.mark.asyncio
+    async def test_self_duplicate_and_system_frames_are_dropped(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch)
+        adapter._my_user_id = "bot1"
+        seen = []
+
+        async def capture(event):
+            seen.append(event)
+
+        adapter.handle_message = capture
+        msg = {"id": "m1", "senderId": "u9", "messageType": "text", "content": "hi"}
+        await adapter._on_message_new({"chatId": "c1", "message": msg})
+        await adapter._on_message_new({"chatId": "c1", "message": msg})  # redelivery
+        await adapter._on_message_new(
+            {"chatId": "c1", "message": {**msg, "id": "m2", "senderId": "bot1"}})  # self-filter
+        await adapter._on_message_new(
+            {"chatId": "c1", "message": {"id": "m3", "senderId": "u9", "messageType": "system",
+                                         "content": "x joined"}})
+        await asyncio.sleep(0)  # let the cache-miss chats.get task run out (no WS -> no-op)
+        assert len(seen) == 1
+        event = seen[0]
+        assert event.text == "hi"
+        assert event.source.chat_id == "c1" and event.source.user_id == "u9"
+
+    @pytest.mark.asyncio
+    async def test_media_is_fetched_only_for_authorized_senders(self, monkeypatch):
+        import valse_platform.adapter as adapter_mod
+        monkeypatch.setattr(adapter_mod, "_cache_inbound",
+                            AsyncMock(return_value="/cached/path"))
+        frame = {"chatId": "c1", "message": {
+            "id": "m1", "senderId": "u9", "messageType": "file",
+            "mediaUrl": "/media/u9/report.pdf",
+            "metadata": {"media": {"kind": "file", "name": "report.pdf",
+                                   "mimeType": "application/pdf"}}}}
+
+        adapter = _make_adapter(monkeypatch)  # authorized -> True
+        adapter._my_user_id = "bot1"
+        seen = []
+
+        async def capture(event):
+            seen.append(event)
+
+        adapter.handle_message = capture
+        client = SimpleNamespace(download=AsyncMock(return_value=b"pdf-bytes"))
+        adapter._client = client
+        await adapter._on_message_new(frame)
+        assert client.download.await_count == 1
+        assert seen and seen[0].media_urls == ["/cached/path"]
+
+        denied = _make_adapter(monkeypatch)
+        denied._my_user_id = "bot1"
+        denied.handle_message = capture
+        denied.set_authorization_check(lambda *args, **kwargs: False)
+        denied._client = client
+        seen.clear()
+        await denied._on_message_new(frame)
+        await asyncio.sleep(0)
+        assert client.download.await_count == 1  # no token/disk spent on an unknown sender
+        assert seen == []
+
+
+class TestValseStandalone:
+    @pytest.mark.asyncio
+    async def test_missing_credentials_report_nothing_sent(self, monkeypatch):
+        from valse_platform.adapter import _standalone_send
+        _clear_valse_env(monkeypatch)
+        result = await _standalone_send(PlatformConfig(enabled=True, extra={}), "chat1", "hi")
+        assert result.get("success") is not True
+        assert "error" in result
+        assert result.get("retryable") is True  # nothing reached the chat: cron may replay

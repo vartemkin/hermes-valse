@@ -1,0 +1,46 @@
+name: valse-platform
+label: VALSE
+kind: platform
+version: 1.0.0
+description: >
+  VALSE Messenger gateway adapter for Hermes Agent.
+  Connects to a VALSE instance as a bot user account (REST login + JSON
+  WebSocket, protocol 2) and relays messages between VALSE direct/group
+  chats and the Hermes agent. Supports native file upload/download with
+  server-signed media objects, replies, edits, per-user allowlists, and
+  home-channel cron delivery.
+author: NousResearch
+requires_env:
+  - name: VALSE_API_URL
+    description: "VALSE API base URL (e.g. https://web.valse.me/api/v1)"
+    prompt: "VALSE API URL"
+    password: false
+  - name: VALSE_BOT_EMAIL
+    description: "Bot account email (bot-<slug>@bot.local, created via /messenger/bot/create)"
+    prompt: "VALSE bot email"
+    password: false
+  - name: VALSE_BOT_PASSWORD
+    description: "Bot account password (6-32 characters)"
+    prompt: "VALSE bot password"
+    password: true
+optional_env:
+  - name: VALSE_CLIENT_ID
+    description: "WS clientId label for this session (default: the bot email's local part)"
+    prompt: "VALSE client id label"
+    password: false
+  - name: VALSE_ALLOWED_USERS
+    description: "Comma-separated VALSE user IDs allowed to talk to the bot"
+    prompt: "Allowed users (comma-separated)"
+    password: false
+  - name: VALSE_ALLOW_ALL_USERS
+    description: "Allow any VALSE user to trigger the bot (dev only)"
+    prompt: "Allow all users? (true/false)"
+    password: false
+  - name: VALSE_HOME_CHANNEL
+    description: "Default chat ID for cron / notification delivery"
+    prompt: "Home chat ID"
+    password: false
+  - name: VALSE_HOME_CHANNEL_NAME
+    description: "Display name for the VALSE home channel"
+    prompt: "Home channel display name"
+    password: false
